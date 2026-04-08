@@ -1,0 +1,169 @@
+import sys
+
+# ==========================================
+# 0. CRASH CATCHER FOR MISSING LIBRARIES
+# ==========================================
+try:
+    from backtesting import Backtest, Strategy
+    import yfinance as yf
+    import pandas as pd
+    import numpy as np
+except ImportError as e:
+    print("\n❌ CRITICAL ERROR: A required Python library is missing!")
+    print(f"Error Details: {e}")
+    print("pip install backtesting yfinance pandas numpy bokeh")
+    sys.exit()
+
+# ==========================================
+# 1. THE MULTI-TIMEFRAME ORDER FLOW BOT
+# ==========================================
+class ICT_MTF_OrderFlowBot(Strategy):
+    
+    def init(self):
+        # 1. MTF Data Tracking
+        # We resample the 1m data to 5m and 15m to find HTF Ranges
+        self.df_5m = self.data.df.resample('5min').agg({
+            'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'
+        }).dropna()
+        
+        self.df_15m = self.data.df.resample('15min').agg({
+            'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'
+        }).dropna()
+
+        # 2. Range Tracking
+        self.htf_ranges = [] # Store recent HTF (5m/15m) range high/lows
+        self.htf_bias = 0    # 1 = Bullish HTF, -1 = Bearish HTF
+
+    def next(self):
+        # Minimum data requirement
+        if len(self.data) < 60:
+            return
+
+        current_time = self.data.index[-1]
+        hour = current_time.hour
+        close = self.data.Close[-1]
+        
+        # ---------------------------------------------------------
+        # STEP 1: CALCULATE HTF RANGES (15m and 5m)
+        # ---------------------------------------------------------
+        # We look at the last few chunks of 15m/5m data
+        # Note: In backtesting.py, self.data is 1m. We calculate HTF on the fly.
+        lookback_15m = self.data.df.iloc[-45:].resample('15min').agg({'High': 'max', 'Low': 'min'})
+        lookback_5m = self.data.df.iloc[-15:].resample('5min').agg({'High': 'max', 'Low': 'min'})
+
+        # Current 15m Range
+        r15_high = lookback_15m['High'].max()
+        r15_low = lookback_15m['Low'].min()
+        r15_eq = (r15_high + r15_low) / 2 # Equilibrium
+
+        # ---------------------------------------------------------
+        # STEP 2: DETECT BULLISH ORDER FLOW (2+ Higher Ranges)
+        # ---------------------------------------------------------
+        # Check if 5m and 15m have created 2 consecutive higher ranges
+        # Simplified for 1m logic: Is current 5m Low > Previous 5m Low?
+        prev_5m_low = self.data.Low[-6:-1].min()
+        curr_5m_low = self.data.Low[-1]
+        
+        if curr_5m_low > prev_5m_low:
+            self.htf_bias = 1 # Potential Bullish Orderflow
+        else:
+            self.htf_bias = 0
+
+        # ---------------------------------------------------------
+        # STEP 3: 1m FVG ENTRY IN HTF DISCOUNT
+        # ---------------------------------------------------------
+        # Only trade during London (3-5 AM) or NY (8-11 AM) sessions
+        is_trading_session = (3 <= hour <= 5) or (8 <= hour <= 11)
+
+        if is_trading_session and self.htf_bias == 1 and not self.position:
+            
+            # CHECK DISCOUNT: Is 1m price in the lower 50% of 15m Range?
+            if close < r15_eq:
+                
+                # LOOK FOR 1m BULLISH FVG
+                # C1 High < C3 Low
+                c1_h = self.data.High[-3]
+                c3_l = self.data.Low[-1]
+
+                if c3_l > c1_h: # FVG confirmed
+                    # TP: 15m Range High
+                    # SL: 15m Range Low (Protective HTF SL)
+                    tp = r15_high
+                    sl = r15_low
+                    
+                    # Risk Management: Ensure logical trade
+                    if tp > close > sl:
+                        # Risk/Reward Filter
+                        risk = abs(close - sl)
+                        reward = abs(close - tp)
+                        
+                        if risk > 0 and (reward / risk) >= 1.0:
+                            self.buy(tp=tp, sl=sl)
+                            print(f"[{current_time}] 📈 MTF ENTRY: 1m FVG in 15m Discount -> Targeting {tp:.2f}")
+
+        # ---------------------------------------------------------
+        # STEP 4: SESSION EXIT
+        # ---------------------------------------------------------
+        if self.position and hour >= 16:
+            self.position.close()
+
+
+# ==========================================
+# 2. THE BACKTEST EXECUTION & UI GENERATOR
+# ==========================================
+if __name__ == '__main__':
+    try:
+        print("Downloading 1-Minute Data for Nasdaq (NQ=F)...")
+        # period='7d' is max for 1m data on Yahoo Finance
+        df = yf.download('NQ=F', period='7d', interval='1m', auto_adjust=False)
+        
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        
+        df = df.dropna()
+
+        if df.empty:
+            print("\n❌ EXPLANATION: No 1-minute data was downloaded.")
+            sys.exit()
+
+        # Timezone to NY
+        if df.index.tz is None:
+            df.index = df.index.tz_localize('UTC').tz_convert('America/New_York')
+        else:
+            df.index = df.index.tz_convert('America/New_York')
+
+        print(f"✅ Successfully downloaded {len(df)} 1-minute candles.")
+
+        bt = Backtest(df, 
+                      ICT_MTF_OrderFlowBot, 
+                      cash=100000,
+                      margin=0.1,
+                      commission=0.00005,
+                      exclusive_orders=True)
+
+        stats = bt.run()
+        
+        trades = stats['_trades']
+        print("\n📜 --- MULTI-TIMEFRAME PERFORMANCE LOG ---")
+        if trades.empty:
+            print("No MTF setups triggered. Price may not have reached the 15m Discount zone during sessions.")
+        else:
+            print(f"{'Entry Time':<20} | {'Exit Time':<20} | {'PnL ($)':<10} | {'Result'}")
+            print("-" * 75)
+            for _, row in trades.iterrows():
+                res = "WIN" if row['PnL'] > 0 else "LOSS"
+                print(f"{str(row['EntryTime'])[:19]:<20} | {str(row['ExitTime'])[:19]:<20} | ${row['PnL']:<9.2f} | {res}")
+            
+            print("-" * 75)
+            print(f"📊 WIN RATE: { (trades['PnL'] > 0).sum() / len(trades) * 100 :.2f}%")
+            print(f"💰 TOTAL PnL: ${trades['PnL'].sum():.2f}")
+            print("-" * 75)
+
+        bt.plot(resample=False)
+
+    except Exception as e:
+        print(f"\n❌ CRASH DETECTED: {e}")
+    
+    finally:
+        while True:
+            if input("\nType 0 to exit: ") == '0': sys.exit()
